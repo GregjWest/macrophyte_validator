@@ -4,7 +4,7 @@ qgisMinimumVersion=3.0
 qgisMaximumVersion=4.99
 supportsQt6=yes
 description=Field data collection panel for seagrass, mangrove, and saltmarsh validation
-version=1.4
+version=1.5
 author=Greg West
 email=gregory.west@dpird.nsw.gov.au
 
@@ -17,7 +17,7 @@ tags=field data,gps,seagrass,mangrove,saltmarsh,marine,coastal
 
 homepage=https://github.com/GregjWest/QGIS_macrophyte_validator
 category=Vector
-icon=icon.svg
+icon=icon.png
 
 experimental=False
 deprecated=False

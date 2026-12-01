@@ -18,7 +18,8 @@ point-only — never transects).
 
 The GeoPackage is created with BOTH the points and transects layers the
 first time either is needed, so capture order never matters. Existing
-files missing a layer are self-healed on next use.
+files missing a layer are self-healed on next use. Points carry an embedded
+label style; transects carry an embedded line style.
 
 Data is stored in a GeoPackage saved alongside the project file, so records
 persist across sessions.
@@ -42,6 +43,7 @@ LAYER_NAME = "Validation_Data"
 TRANSECT_LAYER_NAME = "Validation_Transects"
 GPKG_FILENAME = "Validation_Data.gpkg"
 QML_FILENAME = "validation_style.qml"
+TRANSECT_QML_FILENAME = "transect_style.qml"
 
 # ----------------------------------------------------------------------
 # Qt5 / Qt6 compatibility shim for field types.
@@ -92,7 +94,7 @@ class MacrophyteDataPlugin:
     # ------------------------------------------------------------------
 
     def initGui(self):
-        icon_path = os.path.join(self.plugin_dir, 'icon.svg')
+        icon_path = os.path.join(self.plugin_dir, 'icon.png')
 
         # One toolbar for the whole tool
         self.toolbar = self.iface.addToolBar("Estuarine Habitat Validation")
@@ -317,12 +319,7 @@ class MacrophyteDataPlugin:
         if not layer:
             return False
 
-        existing_ids = []
-        for f in layer.getFeatures():
-            val = f['id']
-            if val is not None:
-                existing_ids.append(int(val))
-        next_id = max(existing_ids, default=0) + 1
+        next_id = self._next_id(layer)
 
         feat = QgsFeature(layer.fields())
         feat.setGeometry(QgsGeometry.fromPolylineXY(vertices))
@@ -379,7 +376,7 @@ class MacrophyteDataPlugin:
 
     def _last_point_fid(self, layer):
         for f in layer.getFeatures():
-            if f['id'] == self.last_point_id:
+            if self._coerce_int(f['id']) == self.last_point_id:
                 return f.id()
         return None
 
@@ -628,6 +625,7 @@ class MacrophyteDataPlugin:
                 f"The '{TRANSECT_LAYER_NAME}' layer failed to load.")
             return None
 
+        self._apply_transect_style(layer)
         QgsProject.instance().addMapLayer(layer)
         return layer
 
@@ -652,6 +650,58 @@ class MacrophyteDataPlugin:
             LAYER_NAME, "Default validation labelling", True, "")
         layer.triggerRepaint()
 
+    def _apply_transect_style(self, layer):
+        """Load the transect line style from QML and embed it in the
+        GeoPackage so it travels with the data file."""
+        qml_path = os.path.join(self.plugin_dir, TRANSECT_QML_FILENAME)
+
+        if not os.path.exists(qml_path):
+            QgsMessageLog.logMessage(
+                f"Transect style not found: {qml_path}", "Validation",
+                Qgis.Warning)
+            return
+
+        message, ok = layer.loadNamedStyle(qml_path)
+        if not ok:
+            QgsMessageLog.logMessage(
+                f"Transect style load failed: {message}", "Validation",
+                Qgis.Warning)
+            return
+
+        layer.saveStyleToDatabase(
+            TRANSECT_LAYER_NAME, "Default transect style", True, "")
+        layer.triggerRepaint()
+
+    # ------------------------------------------------------------------
+    # ID helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _coerce_int(val):
+        """Return val as an int, or None if it can't be — covers Python None,
+        QVariant NULLs (which are NOT Python None), and any non-numeric value.
+        A NULL/junk id in the table must never crash a save."""
+        if val is None:
+            return None
+        # QVariant NULLs expose isNull(); treat them as missing
+        is_null = getattr(val, "isNull", None)
+        if callable(is_null) and val.isNull():
+            return None
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return None
+
+    def _next_id(self, layer):
+        """Next free integer id for the layer, tolerant of NULL/non-numeric
+        ids already present (which would otherwise raise TypeError)."""
+        existing_ids = []
+        for f in layer.getFeatures():
+            num = self._coerce_int(f['id'])
+            if num is not None:
+                existing_ids.append(num)
+        return max(existing_ids, default=0) + 1
+
     # ------------------------------------------------------------------
     # Save record — points
     # ------------------------------------------------------------------
@@ -671,12 +721,7 @@ class MacrophyteDataPlugin:
                 "valid numbers.")
             return False
 
-        existing_ids = []
-        for f in layer.getFeatures():
-            val = f['id']
-            if val is not None:
-                existing_ids.append(int(val))
-        next_id = max(existing_ids, default=0) + 1
+        next_id = self._next_id(layer)
 
         feat = QgsFeature(layer.fields())
         feat.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(lon, lat)))

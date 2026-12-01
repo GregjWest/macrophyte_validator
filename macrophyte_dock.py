@@ -2,11 +2,12 @@
 Dock panel for macrophyte field data collection.
 Compact layout for scaled laptop screens.
 
-GPS is always the live location source while the panel is open. Map-click
-is a one-shot override for placing a single point somewhere unreachable —
-it never disconnects GPS. Quick Capture (habitat tap saves instantly at the
-GPS position) can be toggled on; arming a map-click placement suspends it
-for that one point, then it resumes automatically.
+GPS is always the live location source while the panel is open. Map-click is
+a one-shot override for placing a single point somewhere unreachable — it
+never disconnects GPS. Quick Capture (habitat tap saves instantly at the GPS
+position) can be toggled on; marking a location — whether by Mark Location or
+Map Click — pauses Quick for that one considered point, then it resumes
+automatically on Add Record or Cancel Point.
 """
 
 from qgis.PyQt.QtCore import pyqtSignal, QDateTime, QTimer, Qt
@@ -19,6 +20,10 @@ ACTIVE_STYLE = "QPushButton { background-color: #2e7d32; color: white; font-weig
 DEFAULT_STYLE = "QPushButton { background-color: #f0f0f0; border: 1px solid #aaa; border-radius: 3px; } QPushButton:hover { background-color: #dde; }"
 ADD_STYLE = "QPushButton { background-color: #1565C0; color: white; font-weight: bold; border-radius: 4px; padding: 4px; }"
 CLEAR_STYLE = "QPushButton { background-color: #c62828; color: white; border-radius: 4px; padding: 4px; }"
+UNDO_STYLE = (
+    "QPushButton { background-color: #00838f; color: white; font-weight: bold; "
+    "border-radius: 4px; padding: 4px; } QPushButton:hover { background-color: #006064; }"
+)
 
 CLICK_ARMED_STYLE = (
     "QPushButton { background-color: #1565C0; color: white; font-weight: bold; "
@@ -61,14 +66,6 @@ STATUS_QUICK_SAVED_STYLE = (
     "QLabel { background: #ffe0b2; border: 1px solid #ffb74d; "
     "border-radius: 3px; padding: 3px; font-size: 9pt; }"
 )
-NOGPS_STYLE = (
-    "QLabel { background: #ffebee; border: 1px solid #ef9a9a; color: #b71c1c; "
-    "border-radius: 3px; padding: 3px; font-size: 9pt; font-weight: bold; }"
-)
-UNDO_STYLE = (
-    "QPushButton { background-color: #00838f; color: white; font-weight: bold; "
-    "border-radius: 4px; padding: 4px; } QPushButton:hover { background-color: #006064; }"
-)
 
 QUICK_DEBOUNCE_MS = 800
 
@@ -95,11 +92,11 @@ HABITAT_VALUE_MAP = {
     "Single Tree":    "Single mangrove tree",
     "Small group":    "Small group of mangroves",
     "Scattered":      "Scattered mangroves",
-    "No Mangrove":    "No mangroves present",
+    "No mangroves":   "No mangroves present",
     "Fringing":       "Fringing mangroves",
     "Widespread":     "Widespread mangroves",
     "Saltmarsh":      "Saltmarsh",
-    "No Saltmrsh":    "No saltmarsh present",
+    "No Saltmarsh":   "No saltmarsh present",
 }
 
 
@@ -247,7 +244,7 @@ class MacrophyteDockWidget(QWidget):
         mn_grid.setContentsMargins(4, 4, 4, 4)
         mangrove_rows = [
             ["Single Tree", "Small group",  "Scattered", "Fringing"],
-            ["Widespread",  "No Mngrves", "Saltmarsh", "No Sltmsh"],
+            ["Widespread",  "No mangroves", "Saltmarsh", "No Saltmarsh"],
         ]
         for r, row in enumerate(mangrove_rows):
             for c, text in enumerate(row):
@@ -333,9 +330,9 @@ class MacrophyteDockWidget(QWidget):
 
         bottom_row.addWidget(clear_all_btn)
         bottom_row.addWidget(cancel_point_btn)
-        bottom_row.addStretch()          # keeps Cancel away from the right group
+        bottom_row.addStretch()
         bottom_row.addWidget(undo_btn)
-        bottom_row.addSpacing(12)        # gap between Undo and Add Record
+        bottom_row.addSpacing(12)
         bottom_row.addWidget(add_btn)
         layout.addLayout(bottom_row)
 
@@ -349,7 +346,7 @@ class MacrophyteDockWidget(QWidget):
         if not available:
             self.longitude = None
             self.latitude = None
-            self.coord_lbl.setText("⚠ No GPS — connect via GPS Toolbar")
+            self.coord_lbl.setText("⚠ No GPS — connect GPS")
             self.coord_lbl.setStyleSheet(
                 "font-size: 9pt; color: #b71c1c; font-weight: bold;")
         else:
@@ -382,14 +379,13 @@ class MacrophyteDockWidget(QWidget):
         if armed:
             self.click_btn.setText("🖱 Click map…")
             self.click_btn.setStyleSheet(CLICK_ARMED_STYLE)
-            # Pause Quick Capture for this one placement
             if self.quick_capture:
                 self._refresh_quick_button(paused=True)
         else:
             self.click_btn.setText("🖱 Map Click")
             self.click_btn.setStyleSheet(CLICK_IDLE_STYLE)
-            # Resume Quick if it was on
-            if self.quick_capture:
+            # Only resume Quick here if no considered point is still in progress
+            if self.quick_capture and not self.location_locked:
                 self._refresh_quick_button(paused=False)
                 self._show_quick_idle_status()
 
@@ -398,8 +394,8 @@ class MacrophyteDockWidget(QWidget):
     # ------------------------------------------------------------------
 
     def _on_quick_toggle(self):
-        # Don't allow toggling while a manual placement is in progress
-        if self.map_click_armed:
+        # Don't allow toggling while a considered point is in progress
+        if self.map_click_armed or self.location_locked:
             self.quick_btn.setChecked(self.quick_capture)
             return
         self._set_quick_capture(self.quick_btn.isChecked())
@@ -426,7 +422,7 @@ class MacrophyteDockWidget(QWidget):
             self.quick_btn.setStyleSheet(QUICK_ON_STYLE)
 
     def _show_quick_idle_status(self):
-        self.status_lbl.setText("⚡ Quick Capture ON - Points auto save")
+        self.status_lbl.setText("⚡ Quick Capture ON")
         self.status_lbl.setStyleSheet(STATUS_QUICK_STYLE)
 
     def quick_capture_saved(self, habitat, lat, lon):
@@ -435,7 +431,8 @@ class MacrophyteDockWidget(QWidget):
         QTimer.singleShot(1500, self._reset_quick_status)
 
     def _reset_quick_status(self):
-        if self.quick_capture and not self.map_click_armed:
+        if self.quick_capture and not self.map_click_armed \
+                and not self.location_locked:
             self._show_quick_idle_status()
         elif not self.quick_capture:
             self._reset_status_style()
@@ -448,17 +445,23 @@ class MacrophyteDockWidget(QWidget):
         self.mark_location_requested.emit()
 
     def set_marked_location(self, lon, lat, source="GPS"):
+        """Lock the snapshotted coordinates and update the display.
+        If Quick Capture is on, pause it — a marked location means the user
+        is placing one considered point, so habitat taps should select, not
+        quick-save, until that point is saved or cancelled. This is the
+        shared path for both Mark Location (GPS) and Map Click."""
         self.marked_lon = float(lon)
         self.marked_lat = float(lat)
         self.coord_source = source
         self.location_locked = True
         self.mark_btn.setText("📍 Marked ✔")
         self.mark_btn.setStyleSheet(MARK_LOCKED_STYLE)
-        # A map-click placement has now set its location; disarm the tool
-        # but keep the placement "in progress" until Add Record / Cancel.
-        if self.map_click_armed:
-            self.click_btn.setText("🖱 Map Click")
-            self.click_btn.setStyleSheet(CLICK_IDLE_STYLE)
+
+        # Pause Quick Capture while this considered point is in progress
+        if self.quick_capture:
+            self._refresh_quick_button(paused=True)
+            self.status_lbl.setText("⚡ Quick paused — finish or cancel this point")
+            self.status_lbl.setStyleSheet(STATUS_QUICK_STYLE)
 
     def _reset_mark_btn(self):
         self.mark_btn.setText("📍 Mark Location")
@@ -471,7 +474,7 @@ class MacrophyteDockWidget(QWidget):
     def _habitat_clicked(self, text, source_dict):
         mapped_value = HABITAT_VALUE_MAP.get(text, text)
 
-        # Quick Capture — only when ON and not paused by a manual placement
+        # Quick Capture — only when ON, not paused by a considered point
         if self.quick_capture and not self.map_click_armed \
                 and not self.location_locked:
             now = QDateTime.currentMSecsSinceEpoch()
@@ -516,6 +519,7 @@ class MacrophyteDockWidget(QWidget):
     # ------------------------------------------------------------------
 
     def clear_all(self):
+        """Clear attribute selections only — keeps marked location intact."""
         self.current_habitat       = ""
         self.current_habitat_label = ""
         for d in (self._sg_buttons, self._mn_buttons):
@@ -525,12 +529,16 @@ class MacrophyteDockWidget(QWidget):
         self._update_status()
 
     def _cancel_point(self):
+        """Abandon this point — clears attributes, marked location and marker.
+        GPS tracking continues; Quick Capture resumes if it was paused."""
         self.clear_all()
         self.marked_lon      = None
         self.marked_lat      = None
         self.location_locked = False
+        self.longitude       = None
+        self.latitude        = None
+        self.coord_lbl.setText("—")
         self._reset_mark_btn()
-        # End any in-progress manual placement and resume Quick
         was_armed = self.map_click_armed
         self._set_map_click_armed(False)
         self.cancel_point_requested.emit()
@@ -539,7 +547,8 @@ class MacrophyteDockWidget(QWidget):
             self._show_quick_idle_status()
 
     def _update_status(self):
-        if self.quick_capture and not self.map_click_armed and not self.location_locked:
+        if self.quick_capture and not self.map_click_armed \
+                and not self.location_locked:
             return
         self.status_lbl.setText(
             f"Habitat: {self.current_habitat}" if self.current_habitat else "No selection")
