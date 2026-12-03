@@ -41,6 +41,7 @@ from .macrophyte_dock import MacrophyteDockWidget
 
 LAYER_NAME = "Validation_Data"
 TRANSECT_LAYER_NAME = "Validation_Transects"
+TRANSECT_POINTS_LAYER_NAME = "Validation_Transect_Points"
 GPKG_FILENAME = "Validation_Data.gpkg"
 QML_FILENAME = "validation_style.qml"
 TRANSECT_QML_FILENAME = "transect_style.qml"
@@ -82,8 +83,9 @@ class MacrophyteDataPlugin:
         self.stop_transect_action = None
         self.transect_recording = False
         self.transect_vertices = []       # list of QgsPointXY in WGS84
+        self.transect_times = []          # parallel list of UTC ISO strings
         self.transect_rubberband = None
-        self.transect_start_time = None
+        self.transect_start_utc = None    # UTC ISO string of first fix
 
         self.gps_watchdog = QTimer()
         self.gps_watchdog.setInterval(3000)  # check every 3 seconds
@@ -252,6 +254,24 @@ class MacrophyteDataPlugin:
     # Transect recording
     # ------------------------------------------------------------------
 
+    def _fix_utc_iso(self):
+        """UTC timestamp of the current GPS fix as an ISO-8601 string
+        (e.g. '2026-12-03T01:13:45Z'). GPS UTC time is used — not the
+        computer's local clock — so the record shares a common clock with
+        GPS-time-synced devices such as the GoPro. Falls back to the
+        computer's UTC clock only if the GPS time can't be read."""
+        dt = None
+        if self.gps_connection is not None:
+            try:
+                info = self.gps_connection.currentGPSInformation()
+                if info is not None and info.utcDateTime.isValid():
+                    dt = info.utcDateTime
+            except (RuntimeError, AttributeError):
+                dt = None
+        if dt is None or not dt.isValid():
+            dt = QDateTime.currentDateTimeUtc()
+        return dt.toString("yyyy-MM-ddTHH:mm:ss") + "Z"
+
     def start_transect(self):
         if self.transect_recording:
             return
@@ -265,7 +285,8 @@ class MacrophyteDataPlugin:
             return
 
         self.transect_vertices = []
-        self.transect_start_time = QDateTime.currentDateTime()
+        self.transect_times = []
+        self.transect_start_utc = self._fix_utc_iso()
         self.transect_recording = True
 
         self.transect_rubberband = QgsRubberBand(
@@ -283,6 +304,7 @@ class MacrophyteDataPlugin:
 
     def _append_transect_vertex(self, lon, lat):
         self.transect_vertices.append(QgsPointXY(lon, lat))
+        self.transect_times.append(self._fix_utc_iso())
         if self.transect_rubberband is not None:
             self.transect_rubberband.addPoint(self._to_canvas_crs(lon, lat))
 
@@ -295,16 +317,19 @@ class MacrophyteDataPlugin:
         self.stop_transect_action.setEnabled(False)
 
         vertices = list(self.transect_vertices)
+        times = list(self.transect_times)
         self._clear_transect_rubberband()
         self.transect_vertices = []
+        self.transect_times = []
 
         if len(vertices) < 2:
             self.iface.messageBar().pushWarning(
                 "Transect", "Too few points recorded — transect discarded.")
             return
 
-        end_time = QDateTime.currentDateTime()
-        ok = self._save_transect(vertices, self.transect_start_time, end_time)
+        end_utc = self._fix_utc_iso()
+        ok = self._save_transect(vertices, times,
+                                 self.transect_start_utc, end_utc)
         if ok:
             self.iface.messageBar().pushSuccess(
                 "Transect", f"Transect saved ({len(vertices)} points).")
@@ -314,20 +339,18 @@ class MacrophyteDataPlugin:
             self.iface.mapCanvas().scene().removeItem(self.transect_rubberband)
             self.transect_rubberband = None
 
-    def _save_transect(self, vertices, start_time, end_time):
+    def _save_transect(self, vertices, times, start_utc, end_utc):
         layer = self._get_or_create_transect_layer()
         if not layer:
             return False
 
-        next_id = self._next_id(layer)
+        transect_id = self._next_id(layer)
 
         feat = QgsFeature(layer.fields())
         feat.setGeometry(QgsGeometry.fromPolylineXY(vertices))
-        feat.setAttribute('id', int(next_id))
-        feat.setAttribute('start_time',
-                          start_time.toString("yyyy-MM-dd HH:mm:ss"))
-        feat.setAttribute('end_time',
-                          end_time.toString("yyyy-MM-dd HH:mm:ss"))
+        feat.setAttribute('id', int(transect_id))
+        feat.setAttribute('start_time', str(start_utc) if start_utc else None)
+        feat.setAttribute('end_time', str(end_utc) if end_utc else None)
         feat.setAttribute('vertex_count', len(vertices))
 
         success, added = layer.dataProvider().addFeatures([feat])
@@ -341,7 +364,65 @@ class MacrophyteDataPlugin:
         layer.updateExtents()
         layer.triggerRepaint()
         self.iface.mapCanvas().refresh()
+
+        # Capture the per-vertex timestamped points to the GeoPackage.
+        # These are stored for later analysis (video correlation), NOT
+        # displayed on the map — so a failure here must not undo the line.
+        self._save_transect_vertices(transect_id, vertices, times)
         return True
+
+    def _save_transect_vertices(self, transect_id, vertices, times):
+        """Write one timestamped point per GPS fix into the (non-displayed)
+        transect-points layer. Each point carries the UTC fix time so the
+        transect can be correlated with GPS-time-synced GoPro video."""
+        layer = self._vertex_write_layer()
+        if layer is None:
+            return  # already logged; the line itself is safely saved
+
+        start_id = self._next_id(layer)
+        feats = []
+        for seq, pt in enumerate(vertices, start=1):
+            utc = times[seq - 1] if seq - 1 < len(times) else None
+            f = QgsFeature(layer.fields())
+            f.setGeometry(QgsGeometry.fromPointXY(pt))
+            f.setAttribute('id', int(start_id + seq - 1))
+            f.setAttribute('transect_id', int(transect_id))
+            f.setAttribute('seq', int(seq))
+            f.setAttribute('utc_time', str(utc) if utc else None)
+            f.setAttribute('longitude', float(pt.x()))
+            f.setAttribute('latitude', float(pt.y()))
+            feats.append(f)
+
+        if not feats:
+            return
+        success, _ = layer.dataProvider().addFeatures(feats)
+        if not success:
+            QgsMessageLog.logMessage(
+                "Could not write transect vertex points: "
+                f"{layer.dataProvider().errors()}",
+                "Validation", Qgis.Warning)
+        # No addMapLayer, no canvas refresh — captured, not displayed.
+
+    def _vertex_write_layer(self):
+        """Return a writable handle on the transect-points layer WITHOUT
+        adding it to the project (it is captured, not displayed). Returns
+        None if the GeoPackage/layer can't be prepared."""
+        if not self._ensure_gpkg():
+            return None
+        loaded = QgsProject.instance().mapLayersByName(
+            TRANSECT_POINTS_LAYER_NAME)
+        if loaded:
+            return loaded[0]
+        gpkg_path = self._gpkg_path()
+        layer = QgsVectorLayer(
+            f"{gpkg_path}|layername={TRANSECT_POINTS_LAYER_NAME}",
+            TRANSECT_POINTS_LAYER_NAME, "ogr")
+        if not layer.isValid():
+            QgsMessageLog.logMessage(
+                f"Could not open '{TRANSECT_POINTS_LAYER_NAME}' for writing.",
+                "Validation", Qgis.Warning)
+            return None
+        return layer
 
     # ------------------------------------------------------------------
     # Undo — remove the most recent point (single level, point-only)
@@ -524,6 +605,10 @@ class MacrophyteDataPlugin:
             if not self._write_transect_layer(gpkg_path, file_exists):
                 return None
 
+        if not self._gpkg_has_layer(gpkg_path, TRANSECT_POINTS_LAYER_NAME):
+            if not self._write_transect_points_layer(gpkg_path, file_exists):
+                return None
+
         return gpkg_path
 
     def _write_points_layer(self, gpkg_path, file_exists):
@@ -582,6 +667,40 @@ class MacrophyteDataPlugin:
             QMessageBox.critical(
                 self.iface.mainWindow(), "Transect layer creation failed",
                 f"Could not create the transect layer:\n{writer.errorMessage()}")
+            del writer
+            return False
+        del writer
+        return True
+
+    def _write_transect_points_layer(self, gpkg_path, file_exists):
+        """Create the (non-displayed) point layer that stores one
+        timestamped vertex per GPS fix for later video correlation."""
+        fields = QgsFields()
+        fields.append(QgsField("id",          FIELD_INT))
+        fields.append(QgsField("transect_id", FIELD_INT))
+        fields.append(QgsField("seq",         FIELD_INT))
+        fields.append(QgsField("utc_time",    FIELD_STRING))
+        fields.append(QgsField("longitude",   FIELD_DOUBLE))
+        fields.append(QgsField("latitude",    FIELD_DOUBLE))
+
+        opts = QgsVectorFileWriter.SaveVectorOptions()
+        opts.driverName = "GPKG"
+        opts.fileEncoding = "UTF-8"
+        opts.layerName = TRANSECT_POINTS_LAYER_NAME
+        if file_exists:
+            opts.actionOnExistingFile = \
+                QgsVectorFileWriter.CreateOrOverwriteLayer
+
+        writer = QgsVectorFileWriter.create(
+            gpkg_path, fields, Qgis.WkbType.Point,
+            QgsCoordinateReferenceSystem("EPSG:4326"),
+            QgsProject.instance().transformContext(), opts)
+
+        if writer.hasError() != QgsVectorFileWriter.NoError:
+            QMessageBox.critical(
+                self.iface.mainWindow(), "Transect points layer creation failed",
+                f"Could not create the transect points layer:\n"
+                f"{writer.errorMessage()}")
             del writer
             return False
         del writer
